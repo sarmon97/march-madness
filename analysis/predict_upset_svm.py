@@ -1,18 +1,19 @@
 """
-Trains an SVM to classify Round of 64 games as upsets (lower seed wins)
+Trains an SVM to classify tournament games as upsets (lower seed wins)
 or non-upsets (higher seed wins), using Barttorvik efficiency metrics.
 
-Unlike predict_bracket.py which predicts the winner of every game, this
-model focuses specifically on the upset/non-upset decision. Features are
-X_del = favorite_X - underdog_X (Team 1 minus Team 2), so a negative delta
-means the underdog is actually better on that metric.
+Two models are trained, one per round group:
+    early: R64, R32
+    late:  S16, E8, F4, NCG
+
+Features are X_del = favorite_X - underdog_X (Team 1 minus Team 2).
 
 Usage:
     python analysis/predict_upset_svm.py --year 2025
     python analysis/predict_upset_svm.py --year 2025 --n-features 5 --cv
 
 Requirements:
-    pip install pandas scikit-learn
+    pip install pandas scikit-learn scipy
 """
 
 import argparse
@@ -28,6 +29,13 @@ TOURNAMENT_FILE = f"{DATA_DIR}/all_tournament_results.csv"
 BARTTORVIK_FILE = f"{DATA_DIR}/barttorvik_stats.csv"
 
 N_FEATURES = 5
+
+ROUND_GROUPS = {
+    "R64": "early",
+    "R32": "late", "S16": "late", "E8": "late", "F4": "late", "NCG": "late",
+}
+
+ROUND_ORDER = ["R64", "R32", "S16", "E8", "F4", "NCG"]
 
 FEATURES = [
     "AdjOE", "AdjDE", "Barthag",
@@ -58,7 +66,6 @@ def join_barttorvik(tourn: pd.DataFrame, bart: pd.DataFrame) -> pd.DataFrame:
         how="inner",
     )
 
-    # upset = 1 if underdog (Team 2, lower seed) wins
     merged["upset"] = (merged["Score 2"] > merged["Score 1"]).astype(int)
     return merged
 
@@ -85,41 +92,58 @@ def build_feature_matrix(df: pd.DataFrame, features: list[str]) -> np.ndarray:
     return np.column_stack(cols)
 
 
-def train_model(
-    train_df: pd.DataFrame, features: list[str]
+def _train_single(
+    group_df: pd.DataFrame, features: list[str]
 ) -> tuple[SVC, StandardScaler]:
-    X = build_feature_matrix(train_df, features)
-    y = train_df["upset"].values
-
+    X = build_feature_matrix(group_df, features)
+    y = group_df["upset"].values
     scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X)
-
     model = SVC(kernel="rbf", probability=True, random_state=42)
-    model.fit(X_scaled, y)
+    model.fit(scaler.fit_transform(X), y)
     return model, scaler
+
+
+def train_models(
+    train_df: pd.DataFrame, n_features: int = N_FEATURES
+) -> dict[str, tuple]:
+    """Train one SVM per round group."""
+    models = {}
+    for group in ("early", "late"):
+        group_df = train_df[train_df["Round"].map(ROUND_GROUPS) == group]
+        features = select_top_features(group_df, n_features)
+        model, scaler = _train_single(group_df, features)
+        models[group] = (model, scaler, features)
+    return models
 
 
 def predict_year(
     target_df: pd.DataFrame,
-    model: SVC,
-    scaler: StandardScaler,
-    features: list[str],
+    models: dict[str, tuple],
 ) -> pd.DataFrame:
-    X = build_feature_matrix(target_df, features)
-    X_scaled = scaler.transform(X)
-    probs = model.predict_proba(X_scaled)[:, 1]  # P(upset)
+    chunks = []
+    for group in ("early", "late"):
+        group_df = target_df[target_df["Round"].map(ROUND_GROUPS) == group]
+        if group_df.empty:
+            continue
+        model, scaler, features = models[group]
+        probs = model.predict_proba(scaler.transform(build_feature_matrix(group_df, features)))[:, 1]
 
-    results = target_df[["Team 1", "Seed 1", "Team 2", "Seed 2"]].copy()
-    results["P(upset)"] = probs.round(3)
-    results["Predicted winner"] = np.where(probs >= 0.5, results["Team 2"], results["Team 1"])
+        chunk = group_df[["Round", "Team 1", "Seed 1", "Team 2", "Seed 2"]].copy()
+        chunk["P(upset)"] = probs.round(3)
+        chunk["Predicted winner"] = np.where(probs >= 0.5, chunk["Team 2"], chunk["Team 1"])
 
-    if "Score 1" in target_df.columns and target_df["Score 1"].notna().all():
-        results["Actual winner"] = np.where(
-            target_df["upset"] == 1, results["Team 2"], results["Team 1"]
-        )
-        results["Correct"] = results["Predicted winner"] == results["Actual winner"]
+        if target_df["Score 1"].notna().all():
+            chunk["Actual winner"] = np.where(
+                group_df["upset"] == 1, chunk["Team 2"], chunk["Team 1"]
+            )
+            chunk["Correct"] = chunk["Predicted winner"] == chunk["Actual winner"]
 
-    return results.sort_values("P(upset)", ascending=False).reset_index(drop=True)
+        chunks.append(chunk)
+
+    results = pd.concat(chunks)
+    results["_order"] = results["Round"].map({r: i for i, r in enumerate(ROUND_ORDER)})
+    results = results.sort_values(["_order", "P(upset)"], ascending=[True, False]).drop(columns="_order")
+    return results.reset_index(drop=True)
 
 
 def cross_validate(merged: pd.DataFrame, n_features: int = N_FEATURES) -> None:
@@ -130,9 +154,8 @@ def cross_validate(merged: pd.DataFrame, n_features: int = N_FEATURES) -> None:
         train_df = merged[merged["Year"] != year]
         target_df = merged[merged["Year"] == year].copy()
 
-        features = select_top_features(train_df, n_features)
-        model, scaler = train_model(train_df, features)
-        results = predict_year(target_df, model, scaler, features)
+        models = train_models(train_df, n_features)
+        results = predict_year(target_df, models)
 
         correct = int(results["Correct"].sum())
         total = len(results)
@@ -151,7 +174,7 @@ def cross_validate(merged: pd.DataFrame, n_features: int = N_FEATURES) -> None:
 def main():
     parser = argparse.ArgumentParser(description="Train an SVM to classify upsets vs. non-upsets.")
     parser.add_argument("--year", type=int, required=True, help="Target tournament year")
-    parser.add_argument("--n-features", type=int, default=N_FEATURES, help="Number of top features to use (default 5)")
+    parser.add_argument("--n-features", type=int, default=N_FEATURES, help="Number of top features per group (default 5)")
     parser.add_argument("--cv", action="store_true", help="Run leave-one-year-out cross-validation")
     args = parser.parse_args()
 
@@ -168,15 +191,15 @@ def main():
     train_df = merged[merged["Year"] != args.year]
     target_df = merged[merged["Year"] == args.year].copy()
 
-    top_features = select_top_features(train_df, args.n_features)
-    print(f"Top {args.n_features} features (selected from training data):")
-    for i, feat in enumerate(top_features, 1):
-        print(f"  {i}. {feat}")
+    models = train_models(train_df, args.n_features)
+    for group in ("early", "late"):
+        _, _, features = models[group]
+        print(f"Top {args.n_features} features ({group} rounds):")
+        for i, feat in enumerate(features, 1):
+            print(f"  {i}. {feat}")
     print()
 
-    model, scaler = train_model(train_df, top_features)
-
-    results = predict_year(target_df, model, scaler, top_features)
+    results = predict_year(target_df, models)
     print(f"Tournament upset predictions — {args.year}")
     print("=" * 70)
     print(results.to_string(index=False))
